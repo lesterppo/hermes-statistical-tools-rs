@@ -306,3 +306,16 @@ fn merged_rs_fixes_20261226() {
     assert!(approx(chi2, z * z, 1e-4));
     assert_eq!(out["df"].as_i64().unwrap(), 1);
 }
+
+#[test]
+fn logrank_na_row_does_not_shift_arms() {
+    use hermes_statistical_tools_rs::actions_med::dispatch_med;
+    let params: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(r#"{"t":"T","e":"E","g":"arm"}"#).unwrap();
+    let clean = parse_csv("T,E,arm\n5,1,0\n8,1,0\n12,0,0\n20,1,1\n25,1,1\n30,0,1").unwrap();
+    let with_na = parse_csv("T,E,arm\nNA,1,0\n5,1,0\n8,1,0\n12,0,0\n20,1,1\n25,1,1\n30,0,1").unwrap();
+    let a = dispatch_med("logrank", &clean, &params).unwrap();
+    let b = dispatch_med("logrank", &with_na, &params).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(b["n1"].as_i64().unwrap(), 3);
+}

@@ -946,6 +946,35 @@ impl Table {
     }
     // Listwise-complete aligned numeric columns: dropping missing per
     // column independently shifts rows and misaligns pairs.
+    pub fn numeric_aligned_idx(&self, names: &[&str]) -> Result<(Vec<usize>, Vec<Vec<f64>>), String> {
+        let cols: Vec<Vec<Cell>> = names
+            .iter()
+            .map(|n| self.col(n).ok_or_else(|| format!("Variable '{}' not found", n)))
+            .collect::<Result<_, _>>()?;
+        let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
+        let mut idx = Vec::new();
+        let mut out: Vec<Vec<f64>> = names.iter().map(|_| Vec::new()).collect();
+        for i in 0..n {
+            let mut vals = Vec::with_capacity(names.len());
+            let mut ok = true;
+            for (j, c) in cols.iter().enumerate() {
+                match &c[i] {
+                    Cell::Num(x) if !x.is_nan() => vals.push(*x),
+                    Cell::Txt(s) => {
+                        return Err(format!("Non-numeric value '{}' in column '{}'", s, names[j]))
+                    }
+                    _ => { ok = false; break; }
+                }
+            }
+            if ok {
+                idx.push(i);
+                for (j, v) in vals.into_iter().enumerate() {
+                    out[j].push(v);
+                }
+            }
+        }
+        Ok((idx, out))
+    }
     pub fn numeric_aligned(&self, names: &[&str]) -> Result<Vec<Vec<f64>>, String> {
         let cols: Vec<Vec<Cell>> = names
             .iter()

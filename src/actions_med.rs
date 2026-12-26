@@ -86,6 +86,32 @@ fn pi(params: &serde_json::Map<String, Value>, key: &str, def: i64) -> i64 {
     params.get(key).and_then(|v| v.as_i64()).unwrap_or(def)
 }
 
+
+// Jointly filter (times, events, group) by row: dropping missing t/e
+// without filtering grp shifts observations across arms.
+fn surv_rows(tab: &Table, params: &serde_json::Map<String, Value>)
+    -> Result<(Vec<f64>, Vec<f64>, Vec<crate::Cell>), String> {
+    let tcol = ps(params, "t");
+    let ecol = ps(params, "e");
+    let gcol = ps(params, "g");
+    let (idx, al) = tab.numeric_aligned_idx(&[&tcol, &ecol])?;
+    let grp_all = if !gcol.is_empty() { tab.col(&gcol).unwrap_or_default() } else { Vec::new() };
+    let mut times = Vec::new();
+    let mut ev = Vec::new();
+    let mut grp = Vec::new();
+    for (pos, &i) in idx.iter().enumerate() {
+        if !grp_all.is_empty() && !grp_all.get(i).map(|c| c.is_valid()).unwrap_or(false) {
+            continue;
+        }
+        times.push(al[0][pos]);
+        ev.push(al[1][pos]);
+        if !grp_all.is_empty() {
+            grp.push(grp_all[i].clone());
+        }
+    }
+    Ok((times, ev, grp))
+}
+
 fn km_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Result<Value, String> {
     let tcol = ps(params, "t");
     let ecol = ps(params, "e");
@@ -96,13 +122,11 @@ fn km_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Result<Val
     if tab.col_idx(&tcol).is_none() || tab.col_idx(&ecol).is_none() {
         return Err(format!("km requires columns '{}' and '{}' in data", tcol, ecol));
     }
-    let al = tab.numeric_aligned(&[&tcol, &ecol])?;
-    let (times, ev_raw) = (al[0].clone(), al[1].clone());
-    let n = times.len().min(ev_raw.len());
-    let times = &times[..n];
+    let (times_v, ev_raw, grp) = surv_rows(tab, params)?;
+    let n = times_v.len();
+    let times = &times_v[..n];
     let events: Vec<i64> = ev_raw[..n].iter().map(|e| if *e >= 0.5 { 1 } else { 0 }).collect();
     if !gcol.is_empty() && tab.col_idx(&gcol).is_some() {
-        let grp = tab.col(&gcol).unwrap();
         let mut labels: Vec<String> = Vec::new();
         for c in grp.iter().take(n) {
             let k = c.key();
@@ -142,10 +166,8 @@ fn logrank_two(tab: &Table, params: &serde_json::Map<String, Value>, labels: &[S
     let tcol = ps(params, "t");
     let ecol = ps(params, "e");
     let gcol = ps(params, "g");
-    let al = tab.numeric_aligned(&[&tcol, &ecol])?;
-    let (times, ev_raw) = (al[0].clone(), al[1].clone());
-    let grp = tab.col(&gcol).unwrap();
-    let n = times.len().min(ev_raw.len()).min(grp.len());
+    let (times, ev_raw, grp) = surv_rows(tab, params)?;
+    let n = times.len();
     let mut ev_times: Vec<f64> = (0..n).filter(|&i| ev_raw[i] >= 0.5).map(|i| times[i]).collect();
     ev_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ev_times.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
@@ -172,10 +194,8 @@ fn logrank_multi(tab: &Table, params: &serde_json::Map<String, Value>, labels: &
     let tcol = ps(params, "t");
     let ecol = ps(params, "e");
     let gcol = ps(params, "g");
-    let al = tab.numeric_aligned(&[&tcol, &ecol])?;
-    let (times, ev_raw) = (al[0].clone(), al[1].clone());
-    let grp = tab.col(&gcol).unwrap();
-    let n = times.len().min(ev_raw.len()).min(grp.len());
+    let (times, ev_raw, grp) = surv_rows(tab, params)?;
+    let n = times.len();
     let mut ev_times: Vec<f64> = (0..n).filter(|&i| ev_raw[i] >= 0.5).map(|i| times[i]).collect();
     ev_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ev_times.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
@@ -208,7 +228,7 @@ fn logrank_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Resul
     if tcol.is_empty() || ecol.is_empty() || gcol.is_empty() {
         return Err("logrank requires 't', 'e' and 'g'".into());
     }
-    let grp = tab.col(&gcol).ok_or("group column not found")?;
+    let (_t, _e, grp) = surv_rows(tab, params)?;
     let mut labels: Vec<String> = Vec::new();
     for c in &grp {
         let k = c.key();
@@ -218,7 +238,6 @@ fn logrank_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Resul
     }
     if labels.len() == 2 {
         let (z, pv) = logrank_two(tab, params, &labels)?;
-        let grp = tab.col(&gcol).unwrap();
         let n1 = grp.iter().filter(|c| c.key() == labels[0]).count();
         let n2 = grp.iter().filter(|c| c.key() == labels[1]).count();
         Ok(json!({"chi2": r6(z), "df": 1, "z": r6(z.max(0.0).sqrt()), "p": r6(pv), "g1": labels[0], "g2": labels[1], "n1": n1, "n2": n2}))
