@@ -20,6 +20,10 @@ pub fn rnd(v: f64, nd: i32) -> Option<f64> {
     if !v.is_finite() {
         return None;
     }
+    if v != 0.0 && v.abs() < 10f64.powi(-nd) {
+        let s = format!("{:.2e}", v);
+        return s.parse::<f64>().ok().map(|x| if x == 0.0 { 0.0 } else { x });
+    }
     let m = 10f64.powi(nd);
     let r = (v * m).round() / m;
     Some(if r == 0.0 { 0.0 } else { r })
@@ -45,30 +49,42 @@ pub fn r4o(v: Option<f64>) -> Value {
 
 // ---------- distributions ----------
 pub fn norm_sf(x: f64) -> f64 {
+    if x.is_nan() { return f64::NAN; }
+    if x == f64::INFINITY { return 0.0; }
+    if x == f64::NEG_INFINITY { return 1.0; }
     Normal::new(0.0, 1.0).unwrap().sf(x)
 }
 pub fn norm_cdf(x: f64) -> f64 {
+    if x.is_nan() { return f64::NAN; }
+    if x == f64::INFINITY { return 1.0; }
+    if x == f64::NEG_INFINITY { return 0.0; }
     Normal::new(0.0, 1.0).unwrap().cdf(x)
 }
 pub fn norm_ppf(p: f64) -> f64 {
     Normal::new(0.0, 1.0).unwrap().inverse_cdf(p)
 }
 pub fn t_sf(x: f64, df: f64) -> f64 {
-    if df <= 0.0 {
-        return f64::NAN;
-    }
+    if x.is_nan() || !(df > 0.0) { return f64::NAN; }
+    if x == f64::INFINITY { return 0.0; }
+    if x == f64::NEG_INFINITY { return 1.0; }
     StudentsT::new(0.0, 1.0, df).unwrap().sf(x)
 }
 pub fn t_ppf(p: f64, df: f64) -> f64 {
     StudentsT::new(0.0, 1.0, df).unwrap().inverse_cdf(p)
 }
 pub fn f_sf(x: f64, d1: f64, d2: f64) -> f64 {
+    if x.is_nan() || !(d1 > 0.0) || !(d2 > 0.0) { return f64::NAN; }
+    if x <= 0.0 { return 1.0; }
+    if x == f64::INFINITY { return 0.0; }
     FisherSnedecor::new(d1, d2).unwrap().sf(x)
 }
 pub fn f_ppf(p: f64, d1: f64, d2: f64) -> f64 {
     FisherSnedecor::new(d1, d2).unwrap().inverse_cdf(p)
 }
 pub fn chi2_sf(x: f64, df: f64) -> f64 {
+    if x.is_nan() || !(df > 0.0) { return f64::NAN; }
+    if x <= 0.0 { return 1.0; }
+    if x == f64::INFINITY { return 0.0; }
     ChiSquared::new(df).unwrap().sf(x)
 }
 pub fn chi2_ppf(p: f64, df: f64) -> f64 {
@@ -440,7 +456,7 @@ pub fn shapiro_wilk(vals: &[f64]) -> Option<(f64, f64)> {
         return None;
     }
     let mut y = vals.to_vec();
-    y.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    y.sort_by(|a, b| a.total_cmp(b));
     if n == 3 {
         let c = std::f64::consts::FRAC_1_SQRT_2;
         let a = [-c, 0.0, c];
@@ -689,7 +705,7 @@ pub fn sd1(v: &[f64]) -> f64 {
     var_ddof1(v).sqrt()
 }
 pub fn median_sorted(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(|a, b| a.total_cmp(b));
     let n = v.len();
     if n % 2 == 1 {
         v[n / 2]
@@ -700,7 +716,7 @@ pub fn median_sorted(mut v: Vec<f64>) -> f64 {
 pub fn percentile(v: &[f64], q: f64) -> f64 {
     // numpy default: linear interpolation
     let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s.sort_by(|a, b| a.total_cmp(b));
     if s.is_empty() {
         return f64::NAN;
     }
@@ -743,7 +759,7 @@ pub fn kurtosis_fisher(v: &[f64]) -> f64 {
 // Average ranks (1-based), ties averaged — scipy rankdata default.
 pub fn rankdata(v: &[f64]) -> Vec<f64> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).unwrap());
+    idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]));
     let mut ranks = vec![0.0; v.len()];
     let mut i = 0;
     while i < idx.len() {
@@ -928,6 +944,35 @@ impl Table {
         }
         Ok(out)
     }
+    // Listwise-complete aligned numeric columns: dropping missing per
+    // column independently shifts rows and misaligns pairs.
+    pub fn numeric_aligned(&self, names: &[&str]) -> Result<Vec<Vec<f64>>, String> {
+        let cols: Vec<Vec<Cell>> = names
+            .iter()
+            .map(|n| self.col(n).ok_or_else(|| format!("Variable '{}' not found", n)))
+            .collect::<Result<_, _>>()?;
+        let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
+        let mut out: Vec<Vec<f64>> = names.iter().map(|_| Vec::new()).collect();
+        for i in 0..n {
+            let mut vals = Vec::with_capacity(names.len());
+            let mut ok = true;
+            for (j, c) in cols.iter().enumerate() {
+                match &c[i] {
+                    Cell::Num(x) if !x.is_nan() => vals.push(*x),
+                    Cell::Txt(s) => {
+                        return Err(format!("Non-numeric value '{}' in column '{}'", s, names[j]))
+                    }
+                    _ => { ok = false; break; }
+                }
+            }
+            if ok {
+                for (j, v) in vals.into_iter().enumerate() {
+                    out[j].push(v);
+                }
+            }
+        }
+        Ok(out)
+    }
     // Raw cells (for grouping / categories), truncated to n rows like Python zip semantics.
     pub fn groups_numeric(&self, val_col: &str, grp_col: &str, targets: &[Cell]) -> Result<Vec<Vec<f64>>, String> {
         let vals = self.col(val_col).ok_or_else(|| format!("Variable '{}' not found", val_col))?;
@@ -962,7 +1007,7 @@ impl Table {
     }
 }
 pub fn parse_csv(data: &str) -> Result<Table, String> {
-    let text = data.trim();
+    let text = data.strip_prefix('\u{feff}').unwrap_or(data).trim();
     if text.is_empty() {
         return Err("Could not parse CSV data".to_string());
     }
@@ -1000,6 +1045,9 @@ pub fn parse_csv(data: &str) -> Result<Table, String> {
             field.push(ch);
         }
     }
+    if in_q {
+        return Err("Malformed CSV: unclosed quote".to_string());
+    }
     if !field.is_empty() || !cur.is_empty() {
         cur.push(field);
         rows.push(cur);
@@ -1009,12 +1057,30 @@ pub fn parse_csv(data: &str) -> Result<Table, String> {
         return Err("Could not parse CSV data".to_string());
     }
     let headers: Vec<String> = rows[0].iter().map(|h| h.trim().to_string()).collect();
+    {
+        let mut seen = std::collections::HashSet::new();
+        for h in &headers {
+            if !seen.insert(h.clone()) {
+                return Err(format!("Malformed CSV: duplicate header '{}'", h));
+            }
+        }
+        for (ri, r) in rows.iter().enumerate().skip(1) {
+            if r.len() != headers.len() {
+                return Err(format!(
+                    "Malformed CSV: row {} has {} fields, expected {}",
+                    ri + 1, r.len(), headers.len()
+                ));
+            }
+        }
+    }
     let mut parsed: Vec<Vec<Cell>> = Vec::new();
     for r in &rows[1..] {
         let mut row: Vec<Cell> = Vec::new();
         for j in 0..headers.len() {
             let raw = r.get(j).map(|s| s.as_str()).unwrap_or("").trim();
-            if raw.is_empty() {
+            let is_na = raw.is_empty()
+                || matches!(raw.to_ascii_lowercase().as_str(), "na" | "n/a" | "nan" | "null" | "none" | ".");
+            if is_na {
                 row.push(Cell::Miss);
             } else if let Ok(x) = raw.parse::<f64>() {
                 row.push(Cell::Num(x));

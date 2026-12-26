@@ -1369,7 +1369,10 @@ fn action_gee_ord(tab: &Table, a: &SmArgs) -> Result<Value, String> {
     let cuts = &vals[..vals.len() - 1];
     let ncut = cuts.len();
     let mut names: Vec<String> = cuts.iter().map(|c| format!("I(y>{:.1})", c)).collect();
-    names.extend(clean.names.iter().cloned());
+    // Ordinal thresholds absorb the intercept: keeping const makes the
+    // design rank-deficient and thresholds/SEs non-identifiable.
+    let skip_const = if clean.names.first().map(|s| s.as_str()) == Some("const") { 1 } else { 0 };
+    names.extend(clean.names.iter().skip(skip_const).cloned());
     // Expanded clusters, preserving cluster order and within-cluster
     // position as time (statsmodels repeats the original time per cut).
     let mut clusters: Vec<Cluster> = Vec::new();
@@ -1388,7 +1391,7 @@ fn action_gee_ord(tab: &Table, a: &SmArgs) -> Result<Value, String> {
             for (ci, cut) in cuts.iter().enumerate() {
                 let mut row = vec![0.0; ncut];
                 row[ci] = 1.0;
-                row.extend(clean.x[i].iter().cloned());
+                row.extend(clean.x[i].iter().skip(skip_const).cloned());
                 let ev = if yint[i] > *cut { 1.0 } else { 0.0 };
                 cl.y.push(ev);
                 cl.x.push(row.clone());
@@ -2450,11 +2453,9 @@ mod tests {
     fn gee_ord_identifiable_quantities_match_python() {
         // 30 groups x 2, 3-level ordinal (verification dataset, seed
         // 1000). Python OrdinalGEE independence: slope 1.545350,
-        // ll -58.948603, x SE 0.276463. The design is rank-deficient
-        // by construction (const = sum of threshold dummies), so only
-        // the identifiable combinations are asserted: slope, ll, and
-        // threshold+const sums (Python: 0.800464, -0.773071). The Rust
-        // fit is the min-norm (GLM) resolution of the same system.
+        // ll -58.948603, x SE 0.276463. Const is dropped (thresholds
+        // absorb it; keeping it made the design rank-deficient), so
+        // thresholds are directly identifiable: 0.800464, -0.773071.
         let csv = "id,x,y\n1,0.25,0\n1,0.76,2\n2,-1.21,0\n2,0.52,1\n3,-0.45,0\n3,-0.67,1\n4,-0.36,0\n4,-0.28,1\n5,1.14,2\n5,-1.54,0\n6,-1.81,1\n6,1.87,2\n7,-1.79,0\n7,2.69,2\n8,0.69,2\n8,0.46,2\n9,0.72,2\n9,1.95,2\n10,-0.44,2\n10,-0.63,0\n11,-0.23,2\n11,-0.39,0\n12,-1.55,0\n12,0.57,1\n13,-1.11,0\n13,-0.17,2\n14,0.15,1\n14,0.91,2\n15,0.74,2\n15,0.59,0\n16,-0.47,1\n16,1.03,1\n17,-0.9,0\n17,-0.48,1\n18,0.11,0\n18,0.61,2\n19,0.07,0\n19,0.68,1\n20,1.33,1\n20,-0.76,1\n21,-1.24,0\n21,0.58,2\n22,1.07,2\n22,-1.78,1\n23,2.36,2\n23,1.9,2\n24,0.28,2\n24,0.34,1\n25,0.53,2\n25,0.23,2\n26,-0.21,0\n26,0.92,2\n27,1.19,1\n27,0.57,2\n28,-0.14,0\n28,-1.06,0\n29,0.04,2\n29,0.17,0\n30,-1.06,1\n30,0.4,0";
         let tab = parse_csv(csv).unwrap();
         let a = SmArgs {
@@ -2468,10 +2469,10 @@ mod tests {
         let f = v["f"].as_object().unwrap();
         let t1 = f["I(y>0.0)"]["c"].as_f64().unwrap();
         let t2 = f["I(y>1.0)"]["c"].as_f64().unwrap();
-        let c0 = f["const"]["c"].as_f64().unwrap();
+        assert!(!f.contains_key("const"));
         assert!(close(f["x"]["c"].as_f64().unwrap(), 1.545350, 1e-3));
-        assert!(close(t1 + c0, 0.800464, 1e-3), "t1+c {}", t1 + c0);
-        assert!(close(t2 + c0, -0.773071, 1e-3), "t2+c {}", t2 + c0);
+        assert!(close(t1, 0.800464, 1e-3), "t1 {}", t1);
+        assert!(close(t2, -0.773071, 1e-3), "t2 {}", t2);
         assert!(close(v["ll"].as_f64().unwrap(), -58.948603, 1e-3));
         assert!(close(f["x"]["s"].as_f64().unwrap(), 0.276463, 1e-3));
     }

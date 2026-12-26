@@ -96,8 +96,8 @@ fn km_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Result<Val
     if tab.col_idx(&tcol).is_none() || tab.col_idx(&ecol).is_none() {
         return Err(format!("km requires columns '{}' and '{}' in data", tcol, ecol));
     }
-    let times = tab.numeric(&tcol)?;
-    let ev_raw = tab.numeric(&ecol)?;
+    let al = tab.numeric_aligned(&[&tcol, &ecol])?;
+    let (times, ev_raw) = (al[0].clone(), al[1].clone());
     let n = times.len().min(ev_raw.len());
     let times = &times[..n];
     let events: Vec<i64> = ev_raw[..n].iter().map(|e| if *e >= 0.5 { 1 } else { 0 }).collect();
@@ -122,10 +122,10 @@ fn km_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Result<Val
         let mut out = json!({"g": Value::Object(gmap)});
         if labels.len() == 2 {
             let (z, pv) = logrank_two(tab, params, &labels)?;
-            out.as_object_mut().unwrap().insert("logrank".into(), json!({"z": r6(z), "p": r6(pv), "g1": labels[0], "g2": labels[1]}));
+            out.as_object_mut().unwrap().insert("logrank".into(), json!({"chi2": r6(z), "df": 1, "z": r6(z.max(0.0).sqrt()), "p": r6(pv), "g1": labels[0], "g2": labels[1]}));
         } else if labels.len() > 2 {
             let (z, pv) = logrank_multi(tab, params, &labels)?;
-            out.as_object_mut().unwrap().insert("logrank".into(), json!({"z": r6(z), "p": r6(pv), "k": labels.len()}));
+            out.as_object_mut().unwrap().insert("logrank".into(), json!({"chi2": r6(z), "df": labels.len() - 1, "p": r6(pv), "k": labels.len()}));
         }
         return Ok(out);
     }
@@ -142,8 +142,8 @@ fn logrank_two(tab: &Table, params: &serde_json::Map<String, Value>, labels: &[S
     let tcol = ps(params, "t");
     let ecol = ps(params, "e");
     let gcol = ps(params, "g");
-    let times = tab.numeric(&tcol)?;
-    let ev_raw = tab.numeric(&ecol)?;
+    let al = tab.numeric_aligned(&[&tcol, &ecol])?;
+    let (times, ev_raw) = (al[0].clone(), al[1].clone());
     let grp = tab.col(&gcol).unwrap();
     let n = times.len().min(ev_raw.len()).min(grp.len());
     let mut ev_times: Vec<f64> = (0..n).filter(|&i| ev_raw[i] >= 0.5).map(|i| times[i]).collect();
@@ -172,8 +172,8 @@ fn logrank_multi(tab: &Table, params: &serde_json::Map<String, Value>, labels: &
     let tcol = ps(params, "t");
     let ecol = ps(params, "e");
     let gcol = ps(params, "g");
-    let times = tab.numeric(&tcol)?;
-    let ev_raw = tab.numeric(&ecol)?;
+    let al = tab.numeric_aligned(&[&tcol, &ecol])?;
+    let (times, ev_raw) = (al[0].clone(), al[1].clone());
     let grp = tab.col(&gcol).unwrap();
     let n = times.len().min(ev_raw.len()).min(grp.len());
     let mut ev_times: Vec<f64> = (0..n).filter(|&i| ev_raw[i] >= 0.5).map(|i| times[i]).collect();
@@ -221,10 +221,10 @@ fn logrank_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Resul
         let grp = tab.col(&gcol).unwrap();
         let n1 = grp.iter().filter(|c| c.key() == labels[0]).count();
         let n2 = grp.iter().filter(|c| c.key() == labels[1]).count();
-        Ok(json!({"z": r6(z), "p": r6(pv), "g1": labels[0], "g2": labels[1], "n1": n1, "n2": n2}))
+        Ok(json!({"chi2": r6(z), "df": 1, "z": r6(z.max(0.0).sqrt()), "p": r6(pv), "g1": labels[0], "g2": labels[1], "n1": n1, "n2": n2}))
     } else {
         let (z, pv) = logrank_multi(tab, params, &labels)?;
-        Ok(json!({"z": r6(z), "p": r6(pv), "k": labels.len()}))
+        Ok(json!({"chi2": r6(z), "df": labels.len() - 1, "p": r6(pv), "k": labels.len()}))
     }
 }
 
@@ -237,10 +237,12 @@ fn cox_action(tab: &Table, params: &serde_json::Map<String, Value>) -> Result<Va
     if tcol.is_empty() || ecol.is_empty() || preds.is_empty() {
         return Err("cox requires 't', 'e' and 'p' (predictor list)".into());
     }
-    let times = tab.numeric(&tcol)?;
-    let ev_raw = tab.numeric(&ecol)?;
-    let xcols: Vec<Vec<f64>> = preds.iter().map(|c| tab.numeric(c).unwrap_or_default()).collect();
-    let n = times.len().min(ev_raw.len()).min(xcols.iter().map(|c| c.len()).min().unwrap_or(0));
+    let mut names_al: Vec<&str> = vec![&tcol, &ecol];
+    names_al.extend(preds.iter().map(|s| s.as_str()));
+    let al = tab.numeric_aligned(&names_al)?;
+    let (times, ev_raw) = (al[0].clone(), al[1].clone());
+    let xcols: Vec<Vec<f64>> = al[2..].to_vec();
+    let n = times.len();
     let times = &times[..n];
     let events: Vec<i64> = ev_raw[..n].iter().map(|e| if *e >= 0.5 { 1 } else { 0 }).collect();
     let k = preds.len();

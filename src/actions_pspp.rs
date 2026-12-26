@@ -296,7 +296,8 @@ fn crosstab(tab: &Table, p: &P) -> Result<Value, String> {
         }
         res.as_object_mut().unwrap().insert("fp".into(), r4(fp.min(1.0)));
         let (mut av, mut bv, mut cv, mut dv) = (a as f64, b as f64, c as f64, d as f64);
-        if bv == 0.0 || cv == 0.0 {
+        let corrected = av == 0.0 || bv == 0.0 || cv == 0.0 || dv == 0.0;
+        if corrected {
             av += 0.5;
             bv += 0.5;
             cv += 0.5;
@@ -307,6 +308,9 @@ fn crosstab(tab: &Table, p: &P) -> Result<Value, String> {
             let se = (1.0 / av + 1.0 / bv + 1.0 / cv + 1.0 / dv).sqrt();
             res.as_object_mut().unwrap().insert("OR".into(), r4(orv));
             res.as_object_mut().unwrap().insert("OR_ci".into(), json!([r4((orv.ln() - 1.96 * se).exp()), r4((orv.ln() + 1.96 * se).exp())]));
+            if corrected {
+                res.as_object_mut().unwrap().insert("OR_corrected".into(), json!(true));
+            }
         }
         if p.paired {
             let (bv2, cv2) = (obs[0][1], obs[1][0]);
@@ -334,36 +338,40 @@ fn ttest(tab: &Table, p: &P) -> Result<Value, String> {
     let (x, y) = (&grps[0], &grps[1]);
     let (v1, v2) = (var_ddof1(x), var_ddof1(y));
     let (n1, n2) = (x.len(), y.len());
+    let md = mean(y) - mean(x);
     if v1 == 0.0 && v2 == 0.0 {
-        return Ok(json!({"n1": n1, "n2": n2, "m1": r4(mean(x)), "m2": r4(mean(y)), "t": 0, "df": 0, "p": 1.0, "d": 0, "md": 0, "ci_l": Value::Null, "ci_u": Value::Null, "warn": "zero variance in both groups"}));
+        return Ok(json!({"n1": n1, "n2": n2, "m1": r4(mean(x)), "m2": r4(mean(y)), "t": 0, "df": 0, "p": 1.0, "d": 0, "md": r4(md), "dir": "g2-g1", "ci_l": Value::Null, "ci_u": Value::Null, "warn": "zero variance in both groups"}));
     }
     if v1 == 0.0 || v2 == 0.0 {
-        return Ok(json!({"n1": n1, "n2": n2, "m1": r4(mean(x)), "m2": r4(mean(y)), "t": Value::Null, "df": Value::Null, "p": Value::Null, "d": Value::Null, "md": Value::Null, "ci_l": Value::Null, "ci_u": Value::Null, "warn": "zero variance in one group"}));
+        return Ok(json!({"n1": n1, "n2": n2, "m1": r4(mean(x)), "m2": r4(mean(y)), "t": Value::Null, "df": Value::Null, "p": Value::Null, "d": Value::Null, "md": r4(md), "dir": "g2-g1", "ci_l": Value::Null, "ci_u": Value::Null, "warn": "zero variance in one group"}));
     }
     let se = (v1 / n1 as f64 + v2 / n2 as f64).sqrt();
-    let t = (mean(x) - mean(y)) / se;
+    // t uses g2 - g1 so sign(t) == sign(md) == sign(d)
+    let t = md / se;
     let df = (v1 / n1 as f64 + v2 / n2 as f64).powi(2)
         / ((v1 / n1 as f64).powi(2) / (n1 - 1) as f64 + (v2 / n2 as f64).powi(2) / (n2 - 1) as f64);
-    let md = mean(y) - mean(x);
     let tc = t_ppf(0.975, df);
-    Ok(json!({"n1": n1, "n2": n2, "m1": r4(mean(x)), "m2": r4(mean(y)), "sd1": r4(sd1(x)), "sd2": r4(sd1(y)), "t": r4(t), "df": r4(df), "p": r4(2.0 * t_sf(t.abs(), df)), "d": r4(cohens_d(x, y)), "md": r4(md), "ci_l": r4(md - tc * se), "ci_u": r4(md + tc * se)}))
+    Ok(json!({"n1": n1, "n2": n2, "m1": r4(mean(x)), "m2": r4(mean(y)), "sd1": r4(sd1(x)), "sd2": r4(sd1(y)), "t": r4(t), "df": r4(df), "p": r4(2.0 * t_sf(t.abs(), df)), "d": r4(cohens_d(x, y)), "md": r4(md), "dir": "g2-g1", "ci_l": r4(md - tc * se), "ci_u": r4(md + tc * se)}))
 }
 
 fn pttest(tab: &Table, p: &P) -> Result<Value, String> {
     if p.a.is_empty() || p.v1.is_empty() || tab.col_idx(&p.a).is_none() || tab.col_idx(&p.v1).is_none() {
         return Err("a (var1), v (var2) required".into());
     }
-    let x1 = tab.numeric(&p.a)?;
-    let x2 = tab.numeric(&p.v1)?;
-    let n = x1.len().min(x2.len());
+    let al = tab.numeric_aligned(&[&p.a, &p.v1])?;
+    let (x1, x2) = (&al[0], &al[1]);
+    let n = x1.len();
     if n < 3 {
         return Err("Need ≥3 pairs".into());
     }
     let diff: Vec<f64> = (0..n).map(|i| x1[i] - x2[i]).collect();
     let sd = sd1(&diff);
-    let t = if sd > 0.0 { mean(&diff) / (sd / (n as f64).sqrt()) } else { 0.0 };
-    let d = if sd > 0.0 { mean(&diff) / sd } else { 0.0 };
-    Ok(json!({"n": n, "m1": r4(mean(&x1[..n])), "m2": r4(mean(&x2[..n])), "t": r4(t), "df": n - 1, "p": r4(2.0 * t_sf(t.abs(), (n - 1) as f64)), "d": r4(d), "md": r4(mean(&diff))}))
+    if sd < 1e-9 {
+        return Ok(json!({"n": n, "m1": r4(mean(x1)), "m2": r4(mean(x2)), "t": Value::Null, "df": n - 1, "p": Value::Null, "d": Value::Null, "md": r4(mean(&diff)), "warn": "zero variance in paired differences"}));
+    }
+    let t = mean(&diff) / (sd / (n as f64).sqrt());
+    let d = mean(&diff) / sd;
+    Ok(json!({"n": n, "m1": r4(mean(x1)), "m2": r4(mean(x2)), "t": r4(t), "df": n - 1, "p": r4(2.0 * t_sf(t.abs(), (n - 1) as f64)), "d": r4(d), "md": r4(mean(&diff))}))
 }
 
 fn ttest1(tab: &Table, p: &P) -> Result<Value, String> {
@@ -376,8 +384,18 @@ fn ttest1(tab: &Table, p: &P) -> Result<Value, String> {
         return Err("Need ≥2 values".into());
     }
     let mu = p.mu.unwrap_or(0.0);
-    let t = (mean(&vals) - mu) / (sd1(&vals) / (n as f64).sqrt());
-    Ok(json!({"n": n, "m": r4(mean(&vals)), "sd": r4(sd1(&vals)), "t": r4(t), "df": n - 1, "p": r4(2.0 * t_sf(t.abs(), (n - 1) as f64)), "mu": mu, "md": r4(mean(&vals) - mu)}))
+    let m = mean(&vals);
+    let s = sd1(&vals);
+    let md = m - mu;
+    let (t, pv) = if !m.is_finite() || !s.is_finite() {
+        (f64::NAN, f64::NAN)
+    } else if s == 0.0 {
+        if md == 0.0 { (0.0, 1.0) } else { (f64::INFINITY * md.signum(), 0.0) }
+    } else {
+        let tv = md / (s / (n as f64).sqrt());
+        (tv, 2.0 * t_sf(tv.abs(), (n - 1) as f64))
+    };
+    Ok(json!({"n": n, "m": r4(m), "sd": r4(s), "t": r4(t), "df": n - 1, "p": r4(pv), "mu": mu, "md": r4(md)}))
 }
 
 fn posthoc(groups: &[Vec<f64>], labels: &[Cell], method: &str) -> Vec<Value> {
@@ -434,10 +452,15 @@ fn anova(tab: &Table, p: &P) -> Result<Value, String> {
     let ss_b: f64 = groups.iter().map(|g| g.len() as f64 * (mean(g) - gm).powi(2)).sum();
     let ss_w: f64 = groups.iter().map(|g| g.iter().map(|x| (x - mean(g)).powi(2)).sum::<f64>()).sum();
     let (df1, df2) = (groups.len() - 1, all.len() - groups.len());
-    let f = (ss_b / df1 as f64) / (ss_w / df2 as f64);
+    let (f, pv) = if ss_w == 0.0 {
+        if ss_b == 0.0 { (0.0, 1.0) } else { (f64::INFINITY, 0.0) }
+    } else {
+        let fv = (ss_b / df1 as f64) / (ss_w / df2 as f64);
+        (fv, f_sf(fv, df1 as f64, df2 as f64))
+    };
     let eta2 = if ss_b + ss_w > 0.0 { ss_b / (ss_b + ss_w) } else { 0.0 };
     let method = if p.posthoc.is_empty() { "tukey" } else { p.posthoc.as_str() };
-    let mut res = json!({"F": r4(f), "df1": df1, "df2": df2, "p": r4(f_sf(f, df1 as f64, df2 as f64)), "eta2": r4(eta2)});
+    let mut res = json!({"F": r4(f), "df1": df1, "df2": df2, "p": r4(pv), "eta2": r4(eta2)});
     if ["tukey", "bonferroni", "gh", ""].contains(&method) {
         res.as_object_mut().unwrap().insert("posthoc".into(), json!(posthoc(&groups, &uq, method)));
     }
@@ -601,8 +624,8 @@ fn wilcoxon_stat_p(diffs: &[f64]) -> (f64, f64) {
 
 fn wilcoxon(tab: &Table, p: &P) -> Result<Value, String> {
     if !p.a.is_empty() && !p.v1.is_empty() && tab.col_idx(&p.a).is_some() && tab.col_idx(&p.v1).is_some() {
-        let x1 = tab.numeric(&p.a)?;
-        let x2 = tab.numeric(&p.v1)?;
+        let al = tab.numeric_aligned(&[&p.a, &p.v1])?;
+        let (x1, x2) = (al[0].clone(), al[1].clone());
         let n = x1.len().min(x2.len());
         let diffs: Vec<f64> = (0..n).map(|i| x1[i] - x2[i]).collect();
         let (w, pv) = wilcoxon_stat_p(&diffs);
@@ -627,7 +650,7 @@ fn friedman(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Variable '{}' not found", var));
         }
     }
-    let arrays: Vec<Vec<f64>> = p.v.iter().map(|v| tab.numeric(v).unwrap_or_default()).collect();
+    let arrays: Vec<Vec<f64>> = tab.numeric_aligned(&p.v.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let n = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     if n < 3 {
         return Err("Need ≥3 subjects".into());
@@ -649,8 +672,8 @@ fn sign(tab: &Table, p: &P) -> Result<Value, String> {
     if p.a.is_empty() || p.v1.is_empty() || tab.col_idx(&p.a).is_none() || tab.col_idx(&p.v1).is_none() {
         return Err("a (var1), v (var2) required".into());
     }
-    let x1 = tab.numeric(&p.a)?;
-    let x2 = tab.numeric(&p.v1)?;
+    let al = tab.numeric_aligned(&[&p.a, &p.v1])?;
+    let (x1, x2) = (al[0].clone(), al[1].clone());
     let n = x1.len().min(x2.len());
     let (mut pos, mut neg, mut ties) = (0i64, 0i64, 0i64);
     for i in 0..n {
@@ -768,7 +791,7 @@ fn corr(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Variable '{}' not found", var));
         }
     }
-    let arrays: Vec<Vec<f64>> = p.v.iter().map(|v| tab.numeric(v).unwrap_or_default()).collect();
+    let arrays: Vec<Vec<f64>> = tab.numeric_aligned(&p.v.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let n = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let mut pairs = Vec::new();
     for i in 0..p.v.len() {
@@ -789,7 +812,7 @@ fn spearman(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Variable '{}' not found", var));
         }
     }
-    let arrays: Vec<Vec<f64>> = p.v.iter().map(|v| tab.numeric(v).unwrap_or_default()).collect();
+    let arrays: Vec<Vec<f64>> = tab.numeric_aligned(&p.v.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let n = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let ranks: Vec<Vec<f64>> = arrays.iter().map(|a| rankdata(&a[..n])).collect();
     let mut pairs = Vec::new();
@@ -812,7 +835,7 @@ fn partial(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Variable '{}' not found", var));
         }
     }
-    let arrays: Vec<Vec<f64>> = all_vars.iter().map(|v| tab.numeric(v).unwrap_or_default()).collect();
+    let arrays: Vec<Vec<f64>> = tab.numeric_aligned(&all_vars.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let n = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let m = all_vars.len();
     let mut cov = DMatrix::zeros(m, m);
@@ -853,11 +876,12 @@ fn reg(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Predictor '{}' not found", pv));
         }
     }
-    let y = tab.numeric(&p.o)?;
-    let xcols: Vec<Vec<f64>> = p.p.iter().map(|pv| tab.numeric(pv).unwrap_or_default()).collect();
-    let n = y.len().min(xcols.iter().map(|c| c.len()).min().unwrap_or(0));
-    let y = &y[..n];
-    let xcols: Vec<Vec<f64>> = xcols.iter().map(|c| c[..n].to_vec()).collect();
+    let mut names_al: Vec<&str> = vec![&p.o];
+    names_al.extend(p.p.iter().map(|s| s.as_str()));
+    let al = tab.numeric_aligned(&names_al)?;
+    let (y, xcols) = (&al[0], &al[1..]);
+    let n = y.len();
+    let xcols: Vec<Vec<f64>> = xcols.to_vec();
     let k = xcols.len() + 1;
     if n <= k {
         return Err(format!("Need more observations ({}) than parameters ({})", n, k));
@@ -876,8 +900,8 @@ fn reg(tab: &Table, p: &P) -> Result<Value, String> {
     if p.p.len() > 1 {
         let mut vifs = Map::new();
         for (idx, pv) in p.p.iter().enumerate() {
-            let others: Vec<Vec<f64>> = p.p.iter().enumerate().filter(|(j, _)| *j != idx).map(|(_, q)| tab.numeric(q).unwrap_or_default()[..n].to_vec()).collect();
-            let ysub = tab.numeric(pv).unwrap_or_default()[..n].to_vec();
+            let others: Vec<Vec<f64>> = xcols.iter().enumerate().filter(|(j, _)| *j != idx).map(|(_, c)| c.clone()).collect();
+            let ysub = xcols[idx].clone();
             let vif = match ols(&ysub, &others, true) {
                 Some(o2) if o2.r2 < 1.0 => Some(1.0 / (1.0 - o2.r2)),
                 _ => None,
@@ -986,7 +1010,10 @@ fn logistic(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Predictor '{}' not found", pv));
         }
     }
-    let y_raw = tab.numeric(&p.o)?;
+    let mut names_al: Vec<&str> = vec![&p.o];
+    names_al.extend(p.p.iter().map(|s| s.as_str()));
+    let al = tab.numeric_aligned(&names_al)?;
+    let y_raw = al[0].clone();
     let mut uniq: Vec<i64> = y_raw.iter().filter(|x| x.is_finite()).map(|x| *x as i64).collect();
     uniq.sort();
     uniq.dedup();
@@ -995,10 +1022,9 @@ fn logistic(tab: &Table, p: &P) -> Result<Value, String> {
     }
     let (lo, hi) = (uniq[0] as f64, uniq[1] as f64);
     let y_full: Vec<f64> = y_raw.iter().map(|v| if *v == hi { 1.0 } else { 0.0 }).collect();
-    let xcols_full: Vec<Vec<f64>> = p.p.iter().map(|pv| tab.numeric(pv).unwrap_or_default()).collect();
-    let n = y_full.len().min(xcols_full.iter().map(|c| c.len()).min().unwrap_or(0));
+    let n = y_full.len();
     let y = &y_full[..n];
-    let xcols: Vec<Vec<f64>> = xcols_full.iter().map(|c| c[..n].to_vec()).collect();
+    let xcols: Vec<Vec<f64>> = al[1..].to_vec();
     let x = design(&xcols, n);
     let g = glm_fit(y, &x, "logit").ok_or("Matrix singular — predictors may be collinear or complete separation")?;
     let null_p = mean(y).clamp(1e-10, 1.0 - 1e-10);
@@ -1032,9 +1058,12 @@ fn poisson(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Predictor '{}' not found", pv));
         }
     }
-    let y_full = tab.numeric(&p.o)?;
-    let xcols_full: Vec<Vec<f64>> = p.p.iter().map(|pv| tab.numeric(pv).unwrap_or_default()).collect();
-    let n = y_full.len().min(xcols_full.iter().map(|c| c.len()).min().unwrap_or(0));
+    let mut names_al: Vec<&str> = vec![&p.o];
+    names_al.extend(p.p.iter().map(|s| s.as_str()));
+    let al = tab.numeric_aligned(&names_al)?;
+    let y_full = al[0].clone();
+    let xcols_full: Vec<Vec<f64>> = al[1..].to_vec();
+    let n = y_full.len();
     let k = xcols_full.len() + 1;
     if n <= k {
         return Err(format!("Need more observations ({}) than parameters ({})", n, k));
@@ -1063,7 +1092,7 @@ fn factor(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Variable '{}' not found", var));
         }
     }
-    let arrays: Vec<Vec<f64>> = p.v.iter().map(|v| tab.numeric(v).unwrap_or_default()).collect();
+    let arrays: Vec<Vec<f64>> = tab.numeric_aligned(&p.v.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let n = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let m = p.v.len();
     // Standardized data -> correlation matrix
@@ -1140,7 +1169,7 @@ fn reliability(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Variable '{}' not found", var));
         }
     }
-    let arrays: Vec<Vec<f64>> = p.v.iter().map(|v| tab.numeric(v).unwrap_or_default()).collect();
+    let arrays: Vec<Vec<f64>> = tab.numeric_aligned(&p.v.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let n = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let k = arrays.len() as f64;
     let item_vars: f64 = arrays.iter().map(|a| var_ddof1(&a[..n])).sum();
@@ -1160,8 +1189,8 @@ fn roc(tab: &Table, p: &P) -> Result<Value, String> {
     if p.a.is_empty() || p.v1.is_empty() || tab.col_idx(&p.a).is_none() || tab.col_idx(&p.v1).is_none() {
         return Err("a (binary outcome), v (predictor) required".into());
     }
-    let y_raw = tab.numeric(&p.a)?;
-    let s_raw = tab.numeric(&p.v1)?;
+    let al = tab.numeric_aligned(&[&p.a, &p.v1])?;
+    let (y_raw, s_raw) = (al[0].clone(), al[1].clone());
     let n = y_raw.len().min(s_raw.len());
     let mut pairs: Vec<(f64, f64)> = (0..n).map(|i| (s_raw[i], if (y_raw[i] - p.pos).abs() < 0.001 { 1.0 } else { 0.0 })).collect();
     pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
@@ -1202,8 +1231,8 @@ fn eval_diag(tab: &Table, p: &P) -> Result<Value, String> {
     if p.a.is_empty() || p.v1.is_empty() || tab.col_idx(&p.a).is_none() || tab.col_idx(&p.v1).is_none() {
         return Err("a (reference standard), v (test result) required".into());
     }
-    let refr = tab.numeric(&p.a)?;
-    let test = tab.numeric(&p.v1)?;
+    let al = tab.numeric_aligned(&[&p.a, &p.v1])?;
+    let (refr, test) = (al[0].clone(), al[1].clone());
     let n = refr.len().min(test.len());
     let (mut tp, mut fp, mut fn_, mut tn) = (0i64, 0i64, 0i64, 0i64);
     for i in 0..n {
@@ -1295,8 +1324,8 @@ fn surv_pspp(tab: &Table, p: &P) -> Result<Value, String> {
     if tab.col_idx(&p.o).is_none() || tab.col_idx(&p.v1).is_none() {
         return Err(format!("Variables not found: '{}', '{}'", p.o, p.v1));
     }
-    let times = tab.numeric(&p.v1)?;
-    let ev_raw = tab.numeric(&p.o)?;
+    let al = tab.numeric_aligned(&[&p.v1, &p.o])?;
+    let (times, ev_raw) = (al[0].clone(), al[1].clone());
     let n = times.len().min(ev_raw.len());
     let times = &times[..n];
     let events: Vec<i64> = ev_raw[..n].iter().map(|e| if *e >= 0.5 { 1 } else { 0 }).collect();
@@ -1460,8 +1489,8 @@ fn blandaltman(tab: &Table, p: &P) -> Result<Value, String> {
     if p.a.is_empty() || p.v1.is_empty() || tab.col_idx(&p.a).is_none() || tab.col_idx(&p.v1).is_none() {
         return Err("a (method1), v (method2) required".into());
     }
-    let m1 = tab.numeric(&p.a)?;
-    let m2 = tab.numeric(&p.v1)?;
+    let al = tab.numeric_aligned(&[&p.a, &p.v1])?;
+    let (m1, m2) = (al[0].clone(), al[1].clone());
     let n = m1.len().min(m2.len());
     let diff: Vec<f64> = (0..n).map(|i| m1[i] - m2[i]).collect();
     let avg: Vec<f64> = (0..n).map(|i| (m1[i] + m2[i]) / 2.0).collect();
@@ -1545,9 +1574,9 @@ fn evalue(tab: &Table, p: &P) -> Result<Value, String> {
         if v <= 1.0 {
             let inv = 1.0 / v;
             let e = if inv > 1.0 { inv + (inv * (inv - 1.0)).sqrt() } else { 1.0 };
-            json!({key: v, "E_value": r4(e), "E_lower": r4(0.0), "note": format!("{}<=1: E-value computed on reciprocal (protective effect)", key)})
+            json!({key: v, "E_value": r4(e), "note": format!("{}<=1: E-value computed on reciprocal (protective effect)", key)})
         } else {
-            json!({key: v, "E_value": r4(v + (v * (v - 1.0)).sqrt()), "E_lower": r4(1.0 + (1.0 - 1.0 / v).sqrt())})
+            json!({key: v, "E_value": r4(v + (v * (v - 1.0)).sqrt())})
         }
     };
     if let Some(ov) = p.or_val {
@@ -1570,8 +1599,8 @@ fn evalue(tab: &Table, p: &P) -> Result<Value, String> {
     if p.a.is_empty() || p.v1.is_empty() || tab.col_idx(&p.a).is_none() || tab.col_idx(&p.v1).is_none() {
         return Err("a (exposure), v (outcome) for 2x2 data, or pass or=/rr= directly".into());
     }
-    let exp = tab.numeric(&p.a)?;
-    let out = tab.numeric(&p.v1)?;
+    let al = tab.numeric_aligned(&[&p.a, &p.v1])?;
+    let (exp, out) = (al[0].clone(), al[1].clone());
     let n = exp.len().min(out.len());
     let (mut a, mut b, mut c, mut d) = (0i64, 0i64, 0i64, 0i64);
     for i in 0..n {
@@ -1587,7 +1616,7 @@ fn evalue(tab: &Table, p: &P) -> Result<Value, String> {
     }
     let orv = a as f64 * d as f64 / (b as f64 * c as f64);
     let e = if orv > 1.0 { orv + (orv * (orv - 1.0)).sqrt() } else { 0.0 };
-    Ok(json!({"a": a, "b": b, "c": c, "d": d, "OR": r4(orv), "E_value": r4(e), "E_lower": r4(if orv > 1.0 { 1.0 + (1.0 - 1.0 / orv).sqrt() } else { 0.0 })}))
+    Ok(json!({"a": a, "b": b, "c": c, "d": d, "OR": r4(orv), "E_value": r4(e)}))
 }
 
 fn power_pspp(p: &P) -> Result<Value, String> {
@@ -1595,18 +1624,44 @@ fn power_pspp(p: &P) -> Result<Value, String> {
     let test = if p.power_test.is_empty() { "ttest".to_string() } else { p.power_test.clone() };
     let alpha = p.alpha;
     let pw = if p.pw > 0.0 { p.pw } else { 0.80 };
+    if !(alpha > 0.0 && alpha < 1.0) {
+        return Err("alpha must be between 0 and 1".into());
+    }
+    if !(pw > 0.0 && pw < 1.0) {
+        return Err("power must be between 0 and 1".into());
+    }
     match test.as_str() {
         "ttest" => {
+            if !(p.ratio > 0.0) {
+                return Err("ratio must be > 0".into());
+            }
+            let es = p.es.abs();
             if calc == "n" {
+                if es == 0.0 || !es.is_finite() {
+                    return Err("effect size (es) must be non-zero finite for sample size calculation".into());
+                }
+                let tt_pow = |n1: i64| -> f64 {
+                    let n2 = n1 as f64 * p.ratio;
+                    let ncp = es * (n1 as f64 * n2 / (n1 as f64 + n2)).sqrt();
+                    let df = n1 as f64 + n2 - 2.0;
+                    if df <= 0.0 { return 0.0; }
+                    let tc = t_ppf(1.0 - alpha / 2.0, df);
+                    1.0 - nct_cdf(tc, df, ncp) + nct_cdf(-tc, df, ncp)
+                };
+                // Bracket using normal approx, then refine with exact noncentral-t.
                 let za = norm_ppf(1.0 - alpha / 2.0);
                 let zb = norm_ppf(pw);
-                let n1 = (1.0 + 1.0 / p.ratio) * ((za + zb) / p.es).powi(2);
-                let n2 = n1 * p.ratio;
-                Ok(json!({"n1": n1.ceil() as i64, "n2": n2.ceil() as i64, "n_total": (n1 + n2).ceil() as i64, "d": p.es, "alpha": alpha, "power": pw}))
+                let n1_approx = ((1.0 + 1.0 / p.ratio) * ((za + zb) / es).powi(2)).max(2.0);
+                let mut n1 = (n1_approx as i64 - 5).max(2);
+                while tt_pow(n1) < pw && n1 < 1_000_000 {
+                    n1 += 1;
+                }
+                let n2 = (n1 as f64 * p.ratio).ceil() as i64;
+                Ok(json!({"n1": n1, "n2": n2, "n_total": n1 + n2, "d": p.es, "alpha": alpha, "power": pw}))
             } else {
                 let n1 = p.n.max(2);
                 let n2 = n1 as f64 * p.ratio;
-                let ncp = p.es * (n1 as f64 * n2 / (n1 as f64 + n2)).sqrt();
+                let ncp = es * (n1 as f64 * n2 / (n1 as f64 + n2)).sqrt();
                 let df = n1 as f64 + n2 - 2.0;
                 let tc = t_ppf(1.0 - alpha / 2.0, df);
                 let power = 1.0 - nct_cdf(tc, df, ncp) + nct_cdf(-tc, df, ncp);
@@ -1614,7 +1669,13 @@ fn power_pspp(p: &P) -> Result<Value, String> {
             }
         }
         "prop" => {
+            if !(p.p0 >= 0.0 && p.p0 <= 1.0 && p.p1 >= 0.0 && p.p1 <= 1.0) {
+                return Err("p0 and p1 must be between 0 and 1".into());
+            }
             if calc == "n" {
+                if (p.p1 - p.p0).abs() == 0.0 {
+                    return Err("p0 and p1 must differ for sample size calculation".into());
+                }
                 let za = norm_ppf(1.0 - alpha / 2.0);
                 let zb = norm_ppf(pw);
                 let pb = (p.p0 + p.p1) / 2.0;
@@ -1624,21 +1685,54 @@ fn power_pspp(p: &P) -> Result<Value, String> {
                 let n = p.n.max(2);
                 let za = norm_ppf(1.0 - alpha / 2.0);
                 let se = (p.p0 * (1.0 - p.p0) / n as f64 + p.p1 * (1.0 - p.p1) / n as f64).sqrt();
-                let zp = ((p.p1 - p.p0).abs() - za * (2.0 * p.p0 * (1.0 - p.p0) / n as f64).sqrt()) / se;
+                let pb = (p.p0 + p.p1) / 2.0;
+                let zp = if se > 0.0 {
+                    ((p.p1 - p.p0).abs() - za * (2.0 * pb * (1.0 - pb) / n as f64).sqrt()) / se
+                } else {
+                    0.0
+                };
                 Ok(json!({"power": r4(norm_cdf(zp)), "n_per_group": n, "p0": p.p0, "p1": p.p1, "alpha": alpha}))
             }
         }
         "anova" => {
+            if p.k < 2 {
+                return Err("groups (k) must be >= 2".into());
+            }
+            let f_val = p.es.abs();
             if calc == "n" {
-                let za = norm_ppf(1.0 - alpha / 2.0);
-                let zb = norm_ppf(pw);
-                let g = p.k as f64;
-                let npg = if p.es > 0.0 { 2.0 * (za + zb).powi(2) * g / (p.es.powi(2) * (g - 1.0)) } else { 0.0 };
-                Ok(json!({"n_per_group": npg.ceil() as i64, "n_total": (npg.ceil() * g) as i64, "groups": p.k, "f": p.es, "alpha": alpha, "power": pw}))
+                if f_val == 0.0 || !f_val.is_finite() {
+                    return Err("effect size (es) must be non-zero finite for sample size calculation".into());
+                }
+                let g = p.k;
+                let df1 = (g - 1) as f64;
+                let anova_pow = |npg: i64| -> f64 {
+                    let df2 = (g * (npg - 1)) as f64;
+                    if df2 <= 0.0 { return 0.0; }
+                    let lam = g as f64 * npg as f64 * f_val * f_val;
+                    let fc = f_ppf(1.0 - alpha, df1, df2);
+                    1.0 - ncf_cdf(fc, df1, df2, lam)
+                };
+                // Exponential search + binary search for exact noncentral-F n_per_group.
+                let mut lo = 2i64;
+                let mut hi = 4i64;
+                while anova_pow(hi) < pw && hi < 1_000_000 {
+                    lo = hi;
+                    hi = (hi * 2).min(1_000_000);
+                }
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if anova_pow(mid) >= pw {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                let npg = lo;
+                Ok(json!({"n_per_group": npg, "n_total": npg * g, "groups": g, "f": p.es, "alpha": alpha, "power": pw}))
             } else {
                 let npg = p.n.max(2);
                 let g = p.k;
-                let lam = g as f64 * npg as f64 * p.es.powi(2);
+                let lam = g as f64 * npg as f64 * f_val * f_val;
                 let df1 = (g - 1) as f64;
                 let df2 = (g * (npg - 1)) as f64;
                 let fc = f_ppf(1.0 - alpha, df1, df2);
@@ -1692,7 +1786,7 @@ fn omega(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Variable '{}' not found", var));
         }
     }
-    let arrays: Vec<Vec<f64>> = p.v.iter().map(|v| tab.numeric(v).unwrap_or_default()).collect();
+    let arrays: Vec<Vec<f64>> = tab.numeric_aligned(&p.v.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let n = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let m = p.v.len();
     let mut corr = DMatrix::zeros(m, m);

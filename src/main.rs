@@ -50,7 +50,7 @@ struct Cli {
     #[arg(long)]
     c: Option<String>,
     /// Population mean (one-sample tests)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     mu: Option<f64>,
     /// Paired flag
     #[arg(long)]
@@ -83,7 +83,7 @@ struct Cli {
     #[arg(long)]
     alpha: Option<f64>,
     /// Effect size
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     es: Option<f64>,
     /// n2/n1 ratio
     #[arg(long)]
@@ -101,10 +101,10 @@ struct Cli {
     #[arg(long)]
     calc: Option<String>,
     /// Direct OR (evalue)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     or_val: Option<f64>,
     /// Direct RR (evalue)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     rr_val: Option<f64>,
     /// Time variable (pspp surv)
     #[arg(long)]
@@ -113,10 +113,10 @@ struct Cli {
     #[arg(long)]
     pw: Option<f64>,
     /// Quantile level (quantreg, default 0.5)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     tau: Option<f64>,
     /// Penalty (lasso, default 0.1)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     lam: Option<f64>,
     /// Knots per term (gam, default 5)
     #[arg(long)]
@@ -214,12 +214,21 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let params: serde_json::Map<String, Value> = cli
-        .params
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let params: serde_json::Map<String, Value> = if let Some(s) = cli.params.as_deref() {
+        match serde_json::from_str::<Value>(s) {
+            Ok(Value::Object(m)) => m,
+            Ok(_) => {
+                println!("{}", err("--params must be a JSON object"));
+                std::process::exit(1);
+            }
+            Err(e) => {
+                println!("{}", err(&format!("invalid --params JSON: {}", e)));
+                std::process::exit(1);
+            }
+        }
+    } else {
+        serde_json::Map::new()
+    };
     let out: Value = match tool.as_str() {
         "pspp" => run_pspp(&action, &csv_text, &cli, &params),
         "medical_ext" => run_medical(&action, &csv_text, &params),
@@ -236,12 +245,17 @@ fn main() {
 }
 
 fn run_pspp(action: &str, csv_text: &str, cli: &Cli, params: &serde_json::Map<String, Value>) -> Value {
-    if csv_text.trim().is_empty() {
-        return err("d (CSV data) required");
-    }
-    let tab = match parse_csv(csv_text) {
-        Ok(t) => t,
-        Err(e) => return err(&e),
+    let tab = if csv_text.trim().is_empty() {
+        if action == "power" || action == "evalue" {
+            dummy_table()
+        } else {
+            return err("d (CSV data) required");
+        }
+    } else {
+        match parse_csv(csv_text) {
+            Ok(t) => t,
+            Err(e) => return err(&e),
+        }
     };
     let vlist = split(&cli.v);
     let plist = split(&cli.p);
@@ -418,7 +432,7 @@ fn run_statsmodels(
     let a = hermes_statistical_tools_rs::actions_sm_new::SmArgs {
         o: cli.o.clone().unwrap_or_default(),
         p: split(&cli.p),
-        g: cli.a.clone().unwrap_or_default(),
+        g: cli.a.clone().or_else(|| cli.g.clone()).unwrap_or_default(),
         fam: cli.fam.clone().or_else(|| params_str(params, "fam")).unwrap_or_else(|| "gaussian".to_string()),
         cov: cli.cov.clone().or_else(|| params_str(params, "cov")).unwrap_or_else(|| "exchangeable".to_string()),
         w: wlist,

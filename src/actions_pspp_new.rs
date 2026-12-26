@@ -151,12 +151,11 @@ fn get_xy(tab: &Table, o: &str, preds: &[String]) -> Result<(Vec<f64>, Vec<Vec<f
             return Err(format!("Predictor '{}' not found", pv));
         }
     }
-    let y_full = tab.numeric(o)?;
-    let x_full: Vec<Vec<f64>> = preds.iter().map(|pv| tab.numeric(pv).unwrap_or_default()).collect();
-    let n = y_full.len().min(x_full.iter().map(|c| c.len()).min().unwrap_or(0));
-    let y = y_full[..n].to_vec();
-    let xcols: Vec<Vec<f64>> = x_full.iter().map(|c| c[..n].to_vec()).collect();
-    Ok((y, xcols, n))
+    let mut names_al: Vec<&str> = vec![o];
+    names_al.extend(preds.iter().map(|s| s.as_str()));
+    let al = tab.numeric_aligned(&names_al)?;
+    let n = al[0].len();
+    Ok((al[0].clone(), al[1..].to_vec(), n))
 }
 
 fn coef_names(preds: &[String]) -> Vec<String> {
@@ -242,8 +241,8 @@ fn dca(tab: &Table, p: &P) -> Result<Value, String> {
     if a.is_empty() || v.is_empty() || tab.col_idx(a).is_none() || tab.col_idx(&v).is_none() {
         return Err("a (binary outcome), v (predicted probability) required".into());
     }
-    let y_full = tab.numeric(a)?;
-    let ph_full = tab.numeric(&v)?;
+    let al = tab.numeric_aligned(&[a, &v])?;
+    let (y_full, ph_full) = (al[0].clone(), al[1].clone());
     let n = y_full.len().min(ph_full.len());
     let (y, ph) = (&y_full[..n], &ph_full[..n]);
     let prev = if n > 0 {
@@ -380,9 +379,8 @@ fn mediation(tab: &Table, p: &P) -> Result<Value, String> {
     if tab.col_idx(o).is_none() || tab.col_idx(a).is_none() || tab.col_idx(&v).is_none() {
         return Err("Variables not found".into());
     }
-    let y_full = tab.numeric(o)?;
-    let x_full = tab.numeric(a)?;
-    let m_full = tab.numeric(&v)?;
+    let al = tab.numeric_aligned(&[o, a, &v])?;
+    let (y_full, x_full, m_full) = (al[0].clone(), al[1].clone(), al[2].clone());
     let n = y_full.len().min(x_full.len()).min(m_full.len());
     let (y, xv, mv) = (&y_full[..n], &x_full[..n], &m_full[..n]);
     let ols_slope = |xcol: &[f64], target: &[f64]| -> Option<Vec<f64>> {
@@ -446,8 +444,11 @@ fn pscore(tab: &Table, p: &P) -> Result<Value, String> {
             return Err(format!("Covariate '{}' not found", pv));
         }
     }
-    let treat_full = tab.numeric(&p.a)?;
-    let x_full: Vec<Vec<f64>> = p.p.iter().map(|pv| tab.numeric(pv).unwrap_or_default()).collect();
+    let mut names_al: Vec<&str> = vec![&p.a];
+    names_al.extend(p.p.iter().map(|s| s.as_str()));
+    let al = tab.numeric_aligned(&names_al)?;
+    let treat_full = al[0].clone();
+    let x_full: Vec<Vec<f64>> = al[1..].to_vec();
     let n = treat_full.len().min(x_full.iter().map(|c| c.len()).min().unwrap_or(0));
     let treat = &treat_full[..n];
     let xcols: Vec<Vec<f64>> = x_full.iter().map(|c| c[..n].to_vec()).collect();
@@ -567,8 +568,8 @@ fn gam(tab: &Table, p: &P) -> Result<Value, String> {
 // ---------- zip ----------
 // EM, exactly 5 iterations. QUIRKS (faithful): the Poisson M-step is a plain
 // weighted linear regression of y on X (not a log-link IRLS), and the
-// zero-inflation M-step is a plain linear regression of tau_z on X (not a
-// logistic IRLS). Structural-zero posterior for y>0 is 1e-10, not 0.
+// EM for Zero-Inflated Poisson: weighted Poisson IRLS (log link) and logistic
+// IRLS M-steps, matching current Python master _do_zip.
 fn zip(tab: &Table, p: &P) -> Result<Value, String> {
     let (y, xcols, n) = get_xy(tab, &p.o, &p.p)?;
     let x = design(&xcols, n);
@@ -576,11 +577,17 @@ fn zip(tab: &Table, p: &P) -> Result<Value, String> {
     let logy: Vec<f64> = y.iter().map(|v| v.max(0.1).ln()).collect();
     let mut beta_p = lstsq(&x, &DVector::from_column_slice(&logy)).ok_or("Matrix singular")?;
     let mut gamma = vec![0.0; k];
-    for _ in 0..5 {
-        let mu_p: Vec<f64> = mat_vec(&x, &beta_p).iter().map(|e| e.exp().clamp(1e-10, 1e10)).collect();
+    gamma[0] = -2.0; // start from low structural-zero rate
+    for _ in 0..100 {
+        let beta_old = beta_p.clone();
+        let gamma_old = gamma.clone();
+        let mu_p: Vec<f64> = mat_vec(&x, &beta_p)
+            .iter()
+            .map(|e| e.clamp(-30.0, 30.0).exp().clamp(1e-10, 1e10))
+            .collect();
         let pi_z: Vec<f64> = mat_vec(&x, &gamma)
             .iter()
-            .map(|e| sigmoid(*e).clamp(1e-10, 1.0 - 1e-10))
+            .map(|e| sigmoid(e.clamp(-30.0, 30.0)).clamp(1e-10, 1.0 - 1e-10))
             .collect();
         let tau_z: Vec<f64> = y
             .iter()
@@ -590,29 +597,53 @@ fn zip(tab: &Table, p: &P) -> Result<Value, String> {
                 if *yi < 0.5 {
                     pi / (pi + (1.0 - pi) * (-mu).exp())
                 } else {
-                    1e-10
+                    0.0
                 }
             })
             .collect();
-        let w_p: Vec<f64> = tau_z.iter().map(|t| (1.0 - t).clamp(0.01, 1.0)).collect();
-        let (ata, atb) = xtwx_xtwz(&x, &w_p, &y);
-        beta_p = solve_normal(&ata, &atb).ok_or("Matrix singular")?;
-        let xtx_m = xtx(&x);
-        let xty = x.transpose() * DVector::from_column_slice(&tau_z);
-        gamma = solve_normal(&xtx_m, &xty).ok_or("Matrix singular")?;
+        // M-step Poisson: weighted IRLS with weights (1 - tau_z)
+        let w_p: Vec<f64> = tau_z.iter().map(|t| (1.0 - t).clamp(0.0, 1.0)).collect();
+        for _irls in 0..25 {
+            let eta: Vec<f64> = mat_vec(&x, &beta_p).iter().map(|e| e.clamp(-30.0, 30.0)).collect();
+            let mu: Vec<f64> = eta.iter().map(|e| e.exp().clamp(1e-10, 1e10)).collect();
+            let w: Vec<f64> = w_p.iter().zip(mu.iter()).map(|(wp, m)| wp * m).collect();
+            let z: Vec<f64> = eta.iter().zip(y.iter()).zip(mu.iter()).map(|((e, yi), m)| e + (yi - m) / m).collect();
+            let (ata, atb) = xtwx_xtwz(&x, &w, &z);
+            let Some(beta_new) = solve_normal(&ata, &atb) else { break; };
+            let diff = max_abs_diff(&beta_new, &beta_p);
+            beta_p = beta_new;
+            if diff < 1e-8 { break; }
+        }
+        // M-step zero-inflation: logistic IRLS on fractional tau_z
+        for _irls in 0..25 {
+            let eta: Vec<f64> = mat_vec(&x, &gamma).iter().map(|e| e.clamp(-30.0, 30.0)).collect();
+            let mu: Vec<f64> = eta.iter().map(|e| sigmoid(*e).clamp(1e-10, 1.0 - 1e-10)).collect();
+            let w: Vec<f64> = mu.iter().map(|m| m * (1.0 - m)).collect();
+            let z: Vec<f64> = eta.iter().zip(tau_z.iter()).zip(mu.iter()).zip(w.iter())
+                .map(|(((e, ti), m), wi)| e + (ti - m) / wi)
+                .collect();
+            let (ata, atb) = xtwx_xtwz(&x, &w, &z);
+            let Some(gamma_new) = solve_normal(&ata, &atb) else { break; };
+            let diff = max_abs_diff(&gamma_new, &gamma);
+            gamma = gamma_new;
+            if diff < 1e-8 { break; }
+        }
+        if max_abs_diff(&beta_p, &beta_old) < 1e-7 && max_abs_diff(&gamma, &gamma_old) < 1e-7 {
+            break;
+        }
     }
-    let pi_final: Vec<f64> = mat_vec(&x, &gamma).iter().map(|e| sigmoid(*e)).collect();
+    let pi_final: Vec<f64> = mat_vec(&x, &gamma).iter().map(|e| sigmoid(e.clamp(-500.0, 500.0))).collect();
     let zero_prob = mean(&pi_final);
     let names = coef_names(&p.p);
     let poisson: Vec<Value> = names
         .iter()
         .enumerate()
-        .map(|(i, nm)| json!({"n": nm, "B": r4(beta_p[i]), "IRR": r4(beta_p[i].exp())}))
+        .map(|(i, nm)| json!({"n": nm, "B": r4(beta_p[i]), "IRR": r4(beta_p[i].clamp(-500.0, 500.0).exp())}))
         .collect();
     let zi: Vec<Value> = names
         .iter()
         .enumerate()
-        .map(|(i, nm)| json!({"n": nm, "B": r4(gamma[i]), "OR": r4(gamma[i].exp())}))
+        .map(|(i, nm)| json!({"n": nm, "B": r4(gamma[i]), "OR": r4(gamma[i].clamp(-500.0, 500.0).exp())}))
         .collect();
     Ok(json!({"n": n, "zero_prob": r4(zero_prob), "poisson": poisson, "zero_infl": zi}))
 }
@@ -764,9 +795,10 @@ fn beta_reg(tab: &Table, p: &P) -> Result<Value, String> {
     let eta: Vec<f64> = y.iter().map(|v| (v / (1.0 - v)).ln()).collect();
     let mut beta = lstsq(&x, &DVector::from_column_slice(&eta)).ok_or("Matrix singular")?;
     for _ in 0..30 {
-        let mu: Vec<f64> = mat_vec(&x, &beta).iter().map(|e| sigmoid(*e).clamp(0.001, 0.999)).collect();
+        let eta_cur = mat_vec(&x, &beta);
+        let mu: Vec<f64> = eta_cur.iter().map(|e| sigmoid(*e).clamp(0.001, 0.999)).collect();
         let w: Vec<f64> = mu.iter().map(|m| m * (1.0 - m)).collect();
-        let z: Vec<f64> = eta
+        let z: Vec<f64> = eta_cur
             .iter()
             .zip(y.iter())
             .zip(mu.iter())

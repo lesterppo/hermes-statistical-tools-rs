@@ -953,7 +953,7 @@ fn fit_indices(
     let p = model.observed.len();
     let n = fit.n as f64;
     let k = model.b_free.len() + model.psi_free.len();
-    let chi2 = n * semfit.fun;
+    let chi2 = (n * semfit.fun).max(0.0);
     let dof = (p * (p + 1) / 2) as i64 - k as i64;
     // Baseline (independence) model: Sigma = diag(S).
     let mut sum_log_diag = 0.0;
